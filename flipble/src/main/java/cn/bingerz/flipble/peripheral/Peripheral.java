@@ -19,6 +19,7 @@ import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import cn.bingerz.flipble.central.CentralManager;
 import cn.bingerz.flipble.exception.ConnectException;
@@ -85,12 +86,14 @@ public class Peripheral {
     private long mDisconnectTime;
 
     private long mDelayNotifyConnectEventTime = DEFAULT_DELAY_CONNECT_EVENT;
+    private long mDelayDiscoverServiceTime = DEFAULT_DELAY_DISCOVER_SERVICE;
+    private long mDelayNextCommandTime = DEFAULT_DELAY_NEXT_COMMAND;
 
     private ScanDevice mDevice;
     private BluetoothGattCompat mBluetoothGattCompat;
 
     private final Object mStateLock = new Object();
-    private Boolean mPeripheralBusy = false;
+    private final AtomicBoolean mPeripheralBusy = new AtomicBoolean(false);
 
     private ConnectStateCallback mConnectStateCallback;
     private RssiCallback mRssiCallback;
@@ -100,7 +103,12 @@ public class Peripheral {
     private Map<String, WriteCallback> mWriteCallbackMap = new ConcurrentHashMap<>();
     private Map<String, ReadCallback> mReadCallbackMap = new ConcurrentHashMap<>();
 
-    private Handler mMainHandler = new MyHandler(Looper.getMainLooper());
+    private Handler mMainHandler;
+    private DelayScheduler mNextCommandScheduler;
+
+    interface DelayScheduler {
+        void postDelayed(Runnable task, long delayMs);
+    }
 
     private static final class MyHandler extends Handler {
 
@@ -122,9 +130,6 @@ public class Peripheral {
                     Peripheral peripheral = (Peripheral) msg.obj;
                     if (peripheral != null && peripheral.getBluetoothGattCompat() != null) {
                         BluetoothGattCompat gattCompat = peripheral.getBluetoothGattCompat();
-                        if (peripheral.isDiscoverWithHighPriority()) {
-                            peripheral.requestConnectionPriorityHigh();
-                        }
                         gattCompat.discoverServices();
                     }
                     msg.obj = null;
@@ -351,11 +356,31 @@ public class Peripheral {
     }
 
     public void setDelayNotifyConnectEventTime(long time) {
-        this.mDelayNotifyConnectEventTime = time;
+        this.mDelayNotifyConnectEventTime = Math.max(0L, time);
     }
 
     public long getDelayNotifyConnectEventTime() {
         return this.mDelayNotifyConnectEventTime;
+    }
+
+    public void setDelayDiscoverServiceTime(long time) {
+        this.mDelayDiscoverServiceTime = Math.max(0L, time);
+    }
+
+    public long getDelayDiscoverServiceTime() {
+        return this.mDelayDiscoverServiceTime;
+    }
+
+    public void setDelayNextCommandTime(long time) {
+        this.mDelayNextCommandTime = Math.max(0L, time);
+    }
+
+    public long getDelayNextCommandTime() {
+        return this.mDelayNextCommandTime;
+    }
+
+    void setNextCommandSchedulerForTest(DelayScheduler scheduler) {
+        this.mNextCommandScheduler = scheduler;
     }
 
     public ConnectionState getConnectState() {
@@ -367,25 +392,26 @@ public class Peripheral {
     }
 
     public boolean isBusyState() {
-        return mPeripheralBusy;
+        return mPeripheralBusy.get();
     }
 
     public void setBusyState() {
-        synchronized (mPeripheralBusy) {
-            mPeripheralBusy = true;
-        }
+        mPeripheralBusy.set(true);
     }
 
     public void resetBusyState() {
-        synchronized (mPeripheralBusy) {
-            mPeripheralBusy = false;
-        }
-        getMainHandler().postDelayed(new Runnable() {
+        mPeripheralBusy.set(false);
+        Runnable next = new Runnable() {
             @Override
             public void run() {
                 CentralManager.getInstance().getMultiplePeripheralController().executeNextCommand();
             }
-        }, DEFAULT_DELAY_NEXT_COMMAND);
+        };
+        if (mNextCommandScheduler != null) {
+            mNextCommandScheduler.postDelayed(next, mDelayNextCommandTime);
+        } else {
+            getMainHandler().postDelayed(next, mDelayNextCommandTime);
+        }
     }
 
     public synchronized void addConnectionStateCallback(ConnectStateCallback callback) {
@@ -402,7 +428,11 @@ public class Peripheral {
      * @param notifyCallback
      */
     public synchronized void addNotifyCallback(String uuid, NotifyCallback notifyCallback) {
-        mNotifyCallbackMap.put(uuid, notifyCallback);
+        NotifyCallback previous = mNotifyCallbackMap.put(uuid, notifyCallback);
+        if (previous != null && previous != notifyCallback
+                && previous.getPeripheralConnector() != null) {
+            previous.getPeripheralConnector().notifyMsgInit();
+        }
     }
 
     /**
@@ -410,7 +440,10 @@ public class Peripheral {
      * @param uuid Characteristic UUID of notify command
      */
     public synchronized void removeNotifyCallback(String uuid) {
-        mNotifyCallbackMap.remove(uuid);
+        NotifyCallback previous = mNotifyCallbackMap.remove(uuid);
+        if (previous != null && previous.getPeripheralConnector() != null) {
+            previous.getPeripheralConnector().notifyMsgInit();
+        }
     }
 
     /**
@@ -436,7 +469,11 @@ public class Peripheral {
      * @param indicateCallback
      */
     public synchronized void addIndicateCallback(String uuid, IndicateCallback indicateCallback) {
-        mIndicateCallbackMap.put(uuid, indicateCallback);
+        IndicateCallback previous = mIndicateCallbackMap.put(uuid, indicateCallback);
+        if (previous != null && previous != indicateCallback
+                && previous.getPeripheralConnector() != null) {
+            previous.getPeripheralConnector().indicateMsgInit();
+        }
     }
 
     /**
@@ -444,7 +481,10 @@ public class Peripheral {
      * @param uuid Characteristic UUID of indicate command
      */
     public synchronized void removeIndicateCallback(String uuid) {
-        mIndicateCallbackMap.remove(uuid);
+        IndicateCallback previous = mIndicateCallbackMap.remove(uuid);
+        if (previous != null && previous.getPeripheralConnector() != null) {
+            previous.getPeripheralConnector().indicateMsgInit();
+        }
     }
 
     /**
@@ -470,7 +510,11 @@ public class Peripheral {
      * @param writeCallback
      */
     public synchronized void addWriteCallback(String uuid, WriteCallback writeCallback) {
-        mWriteCallbackMap.put(uuid, writeCallback);
+        WriteCallback previous = mWriteCallbackMap.put(uuid, writeCallback);
+        if (previous != null && previous != writeCallback
+                && previous.getPeripheralConnector() != null) {
+            previous.getPeripheralConnector().writeMsgInit();
+        }
     }
 
     /**
@@ -478,7 +522,10 @@ public class Peripheral {
      * @param uuid Characteristic UUID of write command
      */
     public synchronized void removeWriteCallback(String uuid) {
-        mWriteCallbackMap.remove(uuid);
+        WriteCallback previous = mWriteCallbackMap.remove(uuid);
+        if (previous != null && previous.getPeripheralConnector() != null) {
+            previous.getPeripheralConnector().writeMsgInit();
+        }
     }
 
     /**
@@ -504,7 +551,11 @@ public class Peripheral {
      * @param readCallback
      */
     public synchronized void addReadCallback(String uuid, ReadCallback readCallback) {
-        mReadCallbackMap.put(uuid, readCallback);
+        ReadCallback previous = mReadCallbackMap.put(uuid, readCallback);
+        if (previous != null && previous != readCallback
+                && previous.getPeripheralConnector() != null) {
+            previous.getPeripheralConnector().readMsgInit();
+        }
     }
 
     /**
@@ -512,7 +563,10 @@ public class Peripheral {
      * @param uuid Characteristic UUID of read command
      */
     public synchronized void removeReadCallback(String uuid) {
-        mReadCallbackMap.remove(uuid);
+        ReadCallback previous = mReadCallbackMap.remove(uuid);
+        if (previous != null && previous.getPeripheralConnector() != null) {
+            previous.getPeripheralConnector().readMsgInit();
+        }
     }
 
     /**
@@ -537,15 +591,35 @@ public class Peripheral {
      */
     public synchronized void clearCharacterCallback() {
         if (mNotifyCallbackMap != null) {
+            for (NotifyCallback callback : mNotifyCallbackMap.values()) {
+                if (callback != null && callback.getPeripheralConnector() != null) {
+                    callback.getPeripheralConnector().notifyMsgInit();
+                }
+            }
             mNotifyCallbackMap.clear();
         }
         if (mIndicateCallbackMap != null) {
+            for (IndicateCallback callback : mIndicateCallbackMap.values()) {
+                if (callback != null && callback.getPeripheralConnector() != null) {
+                    callback.getPeripheralConnector().indicateMsgInit();
+                }
+            }
             mIndicateCallbackMap.clear();
         }
         if (mWriteCallbackMap != null) {
+            for (WriteCallback callback : mWriteCallbackMap.values()) {
+                if (callback != null && callback.getPeripheralConnector() != null) {
+                    callback.getPeripheralConnector().writeMsgInit();
+                }
+            }
             mWriteCallbackMap.clear();
         }
         if (mReadCallbackMap != null) {
+            for (ReadCallback callback : mReadCallbackMap.values()) {
+                if (callback != null && callback.getPeripheralConnector() != null) {
+                    callback.getPeripheralConnector().readMsgInit();
+                }
+            }
             mReadCallbackMap.clear();
         }
     }
@@ -1069,11 +1143,18 @@ public class Peripheral {
                     tag, uuid, value, status, Thread.currentThread().getId());
     }
 
+    static boolean isRetryableConnectStatus(int status) {
+        // 蓝牙协议栈可重试连接错误码：0x3E(62) 建连失败, 0x85(133) GATT_ERROR, 0x93(147) 连接超时/控制器忙
+        final int GATT_CONN_FAIL_ESTABLISH = 0x3E;
+        final int GATT_ERROR = 0x85;
+        final int GATT_CONNECTION_TIMEOUT = 0x93;
+        return status == GATT_CONN_FAIL_ESTABLISH
+                || status == GATT_ERROR
+                || status == GATT_CONNECTION_TIMEOUT;
+    }
+
     private void handleConnectRetry(final int status) {
-        //蓝牙协议栈预定义错误码
-        int GATT_ERROR = 0x85;
-        int GATT_CONN_FAIL_ESTABLISH = 0x3E;
-        if (mConnectRetryCount > 0 && (status == GATT_CONN_FAIL_ESTABLISH | status == GATT_ERROR)) {
+        if (mConnectRetryCount > 0 && isRetryableConnectStatus(status)) {
             sendMsgDelayedToMainH(MSG_RETRY_CONNECT, status, 0, Peripheral.this, DEFAULT_DELAY_CONNECT_RETRY);
         } else {
             handleConnectFail(status);
@@ -1093,7 +1174,7 @@ public class Peripheral {
     }
 
     private void sendDiscoverServiceMsg() {
-        sendMsgDelayedToMainH(MSG_DISCOVER_SERVICE, 0, 0, Peripheral.this, DEFAULT_DELAY_DISCOVER_SERVICE);
+        sendMsgDelayedToMainH(MSG_DISCOVER_SERVICE, 0, 0, Peripheral.this, mDelayDiscoverServiceTime);
     }
 
     private void discoverServiceMsgInit() {
@@ -1144,6 +1225,9 @@ public class Peripheral {
                         status, newState, Thread.currentThread().getId());
             mBluetoothGattCompat.setBluetoothGatt(gatt);
             if (newState == BluetoothGatt.STATE_CONNECTED) {
+                if (isDiscoverWithHighPriority()) {
+                    requestConnectionPriorityHigh();
+                }
                 sendDiscoverServiceMsg();
             } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
                 mBluetoothGattCompat.close();

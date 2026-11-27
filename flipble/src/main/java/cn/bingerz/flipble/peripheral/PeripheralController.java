@@ -44,7 +44,7 @@ public class PeripheralController {
     private BluetoothGattService mService;
     private BluetoothGattCharacteristic mCharacteristic;
 
-    private Handler mHandler = new MyHandler();
+    private Handler mHandler;
 
     private static final class MyHandler extends Handler {
         @Override
@@ -112,11 +112,16 @@ public class PeripheralController {
     }
 
     public PeripheralController(Peripheral peripheral) {
+        this(peripheral, new MyHandler());
+    }
+
+    PeripheralController(Peripheral peripheral, Handler handler) {
         if (peripheral == null) {
             throw new IllegalArgumentException("peripheral is null");
         }
         this.mPeripheral = peripheral;
         this.mBluetoothGattCompat = mPeripheral.getBluetoothGattCompat();
+        this.mHandler = handler;
     }
 
     private void setBusyState() {

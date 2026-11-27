@@ -5,8 +5,9 @@ import android.bluetooth.BluetoothDevice;
 import android.os.Build;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Map;
 
 import cn.bingerz.flipble.scanner.lescanner.LeScanCallback;
 import cn.bingerz.flipble.utils.EasyLog;
@@ -18,7 +19,7 @@ import cn.bingerz.flipble.utils.EasyLog;
 public abstract class ScannerPresenter implements LeScanCallback {
 
     private boolean mAllowDuplicates = false;
-    private List<ScanDevice> mScanDevices = new ArrayList<>();
+    private final Map<String, ScanDevice> mScanDeviceMap = new LinkedHashMap<>();
 
     public void setAllowDuplicates(boolean isAllowDup) {
         mAllowDuplicates = isAllowDup;
@@ -39,32 +40,52 @@ public abstract class ScannerPresenter implements LeScanCallback {
             EasyLog.e("Scanner:onLeScan next device is null");
             return;
         }
-        AtomicBoolean hasFound = new AtomicBoolean(false);
-        for (ScanDevice scanDevice : mScanDevices) {
-            if (scanDevice.getAddress().equals(device.getAddress())) {
-                hasFound.set(true);
-            }
+        String address = device.getAddress();
+        if (address == null) {
+            return;
         }
-        if (mAllowDuplicates || !hasFound.get()) {
-            try {
-                EasyLog.i("Device detected Name=%s  Mac=%s  Rssi=%d ",
-                        device.getName(), device.getAddress(), rssi);
-            } catch (SecurityException e) {
-                EasyLog.e(e, "GetName Security Exception, Need BLUETOOTH_SCAN permission.");
+        boolean alreadyFound = mScanDeviceMap.containsKey(address);
+        if (mAllowDuplicates || !alreadyFound) {
+            if (!alreadyFound) {
+                try {
+                    EasyLog.v("Device detected Name=%s  Mac=%s  Rssi=%d ",
+                            device.getName(), address, rssi);
+                } catch (SecurityException e) {
+                    EasyLog.e(e, "GetName Security Exception, Need BLUETOOTH_SCAN permission.");
+                }
             }
-            ScanDevice scanDevice = new ScanDevice(device, rssi, scanRecord);
-            mScanDevices.add(scanDevice);
-            onScanning(scanDevice);
+            dispatchScanDevice(address, new ScanDevice(device, rssi, scanRecord));
         }
     }
 
+    boolean recordAndShouldDispatchForTest(String address, ScanDevice scanDevice) {
+        if (address == null) {
+            return false;
+        }
+        boolean alreadyFound = mScanDeviceMap.containsKey(address);
+        if (mAllowDuplicates || !alreadyFound) {
+            dispatchScanDevice(address, scanDevice);
+            return true;
+        }
+        return false;
+    }
+
+    private void dispatchScanDevice(String address, ScanDevice scanDevice) {
+        mScanDeviceMap.put(address, scanDevice);
+        onScanning(scanDevice);
+    }
+
+    int getCachedDeviceCountForTest() {
+        return mScanDeviceMap.size();
+    }
+
     public final void notifyScanStarted() {
-        mScanDevices.clear();
+        mScanDeviceMap.clear();
         onScanStarted();
     }
 
     public final void notifyScanStopped() {
-        onScanFinished(mScanDevices);
+        onScanFinished(new ArrayList<>(mScanDeviceMap.values()));
     }
 
     public abstract void onScanStarted();
